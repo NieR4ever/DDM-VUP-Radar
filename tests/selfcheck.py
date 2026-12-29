@@ -184,6 +184,69 @@ def check_existing_replay(mod):
     assert set(w.sources)=={'manual'} and w.memory.sync==bridge.original_sync
     return {'existing_buffer_only':True,'room_replacement':True,'keeps_same_source':True,'uncached_excluded':True,'disk_no_auto_sources':True,'toggle_manual_preserved':True,'unload_restores':True,'capture_planner_auto_sources':0}
 
+def check_status_sources(panel,app):
+    from PySide6.QtCore import QObject, Signal
+    class Worker(QObject):
+        updated=Signal(dict)
+    class Handler:
+        _CMD_CALLBACK_DICT={'DANMU_MSG':object()}
+    host=panel.context.window
+    worker=Worker()
+    host._poller=worker
+    wall,hidden=Handler(),Handler()
+    host._danmaku_clients={'1':N(_client=N(_handler=wall))}
+    host._ddm_history_v1=N(clients={'2':[N(_client=N(_handler=hidden)),'name','已连接',object()]})
+    panel.tick.stop()
+    panel.set_scan(True)
+    panel.next_due=time.monotonic()+60
+    panel.poll()
+    assert len(panel.signals.links)==2
+    assert set(panel.priority)=={'1','2'}
+    assert 'LIVE' not in Handler._CMD_CALLBACK_DICT
+    assert wall._CMD_CALLBACK_DICT['DANMU_MSG'] is Handler._CMD_CALLBACK_DICT['DANMU_MSG']
+    worker.updated.emit({'3':{'live':True,'uname':'Test'},'4':{'live':False,'live_known':False}})
+    app.processEvents()
+    panel.poll()
+    assert panel.entries['3']['live'] and panel.entries['3']['source']=='DD 状态'
+    assert panel.entries['4']['live'] is None
+    def push(handler,cmd):
+        handler._CMD_CALLBACK_DICT[cmd](handler,None,{'cmd':cmd})
+    panel.status_started=time.time()-1
+    push(wall,'LIVE')
+    push(hidden,'PREPARING')
+    panel.results.put(('status',['1','2'],{'1':{'live':False},'2':{'live':True}},None))
+    panel.poll()
+    assert panel.entries['1']['live'] is True and panel.entries['2']['live'] is False
+    assert panel.entries['1']['source']=='弹幕推送'
+    assert panel.next_due-time.monotonic()>43
+    assert not panel.priority and not panel.start_worker('status',['3'])
+    push(hidden,'LIVE')
+    push(wall,'PREPARING')
+    panel.poll()
+    assert panel.entries['1']['live'] is False and panel.entries['2']['live'] is True
+    panel.results.put(('feed',None,{'1'},None))
+    panel.poll()
+    assert panel.feed_due-time.monotonic()>890
+    assert panel.previous_feed is None and panel.entries['2']['live'] is True
+    old=hidden._CMD_CALLBACK_DICT['PREPARING']
+    replacement=Handler()
+    host._ddm_history_v1.clients['2'][0]._client._handler=replacement
+    panel.sync_status_sources()
+    assert hidden._CMD_CALLBACK_DICT is Handler._CMD_CALLBACK_DICT
+    old(hidden,None,{'cmd':'PREPARING'})
+    assert panel.event_queue.empty()
+    # A different listener installed later must survive teardown.
+    extra=object()
+    replacement._CMD_CALLBACK_DICT['LIVE']=extra
+    panel.set_scan(False)
+    assert wall._CMD_CALLBACK_DICT is Handler._CMD_CALLBACK_DICT
+    assert replacement._CMD_CALLBACK_DICT['LIVE'] is extra
+    assert 'PREPARING' not in replacement._CMD_CALLBACK_DICT
+    worker.updated.emit({'3':{'live':False}})
+    app.processEvents()
+    assert panel.event_queue.empty()
+    del host._poller,host._danmaku_clients,host._ddm_history_v1
+
 def run():
     report={}
     try:
@@ -218,6 +281,9 @@ def run():
             blank.shutdown()
             sample=[dict(mid=i,roomid=i,uname='SampleHost' if i==1 else f'主播{i}',follower=i) for i in range(1,9532)]
             mod._core.save_public_catalog(sample)
+            probe=mod.Radar(Owner(),Path(d)/'push.json')
+            try:check_status_sources(probe,app)
+            finally:probe.shutdown()
             state=Path(d)/'state.json';p=mod.Radar(Owner(),state)
             assert len(p.entries)==9531 and p.model.rowCount()==9531 and p.auto_wall.isChecked()
             assert p.wall_rank.currentData()=='heat'
@@ -291,7 +357,7 @@ def run():
             assert c.evaluate_feed(p.entries,{r['room']},t)[0]==set()
             c.apply_batch(p.entries,[r['room']],{},t)
             assert c.fresh_live(r,t) is None and r['last_known'] is True and r['checked']==t-1
-            p.priority=[r['room']];p.next_due=time.monotonic()+8;p.feed_due=time.monotonic()+1800
+            p.priority=[r['room']];p.next_due=time.monotonic()+45;p.feed_due=time.monotonic()+180
             p.persist()
             assert not p.start_worker('feed',None)
             p.set_scan(True)
@@ -323,7 +389,7 @@ def run():
             assert rr['checked']==t-1 and rr['last_known'] is True and rr['starts']
             assert r['room'] not in c.select_batch(p2.entries,now=t+5)
             assert p2.priority==[r['room']] and p2.next_due>time.monotonic()
-            assert p2.feed_due>time.monotonic()+1700
+            assert p2.feed_due>time.monotonic()+160
             assert not p2.start_worker('status',[r['room']])
             # Confirmed native event marks state, no additional network request.
             p2.event_queue.put((r['room'],False,{},t+.1));p2.poll()
@@ -335,29 +401,29 @@ def run():
             original=mod.Radar;mod.Radar=lambda owner:original(owner,Path(d)/'startup.json')
             plugin.start_background_if_enabled();assert plugin.panel is not None and plugin.panel.scan and plugin.panel.auto_wall.isChecked()
             plugin.panel.shutdown();mod.Radar=original;app.processEvents()
-            # Explicit 30/40/30 quota under contention and no starvation.
+            # Reserve a share for routine verification even without a shared feed.
             entries={}
             for n in range(1,9001):
                 tier='high' if n<=300 else 'medium' if n<=2000 else 'low'
-                entries[str(n)]={'uid':str(n),'room':str(n),'checked':t-4000,'attempted':t-4000,'live':False,'last_live_at':t-1000 if tier=='medium' else 0.,'starts':[]}
+                entries[str(n)]={'uid':str(n),'room':str(n),'checked':t-8000,'attempted':t-8000,'live':False,'last_live_at':t-1000 if tier=='medium' else 0.,'starts':[]}
             fav={str(n) for n in range(1,301)}
             ids=c.select_batch(entries,now=t,favorites=fav)
             groups=[sum(c.group(entries[k],fav,t)==g for k in ids) for g in ('high','medium','low')]
-            assert groups==[30,40,30],groups
-            # Simulate 1 hour with 8s per batch, all successful offline. Cold reserve
-            # must be serviced despite high-frequency demand.
+            assert groups==[40,15,45],groups
+            # With no push or feed available, sweep even the coldest rooms.
             checked=set()
-            for sec in range(0,3600,8):
+            for sec in range(0,4*3600,c.INTERVAL_MS//1000):
                 now=t+sec
                 b=c.select_batch(entries,now=now,favorites=fav)
                 assert len(b)<=100 and len(b)==len(set(b))
                 checked.update(b)
                 c.apply_batch(entries,b,{k:{'live':False} for k in b},now)
+                if len(checked)==len(entries):break
             assert len(checked)==9000,len(checked)
             wall=check_auto_wall(c,t)
             trends=check_trends(c,t)
             replay=check_existing_replay(mod)
-            report={'trend':trends,'replay_bridge':replay,'startup_auto_wall_default':'PASS','auto_wall':wall,'ui':'PASS','actual_loader_import':'PASS','catalog':9531,'batch':100,'restart_cache':'PASS','request_gate_restart':'PASS','unknown_preserves_last_state':'PASS','feed_bad_data_fallback':'PASS','native_event_reuse':'PASS','quota':groups,'one_hour_simulated_coverage':len(checked),'batch_wall_dispatch':'PASS','network':'not called during offline test'}
+            report={'trend':trends,'replay_bridge':replay,'startup_auto_wall_default':'PASS','auto_wall':wall,'ui':'PASS','actual_loader_import':'PASS','catalog':9531,'batch':100,'restart_cache':'PASS','request_gate_restart':'PASS','unknown_preserves_last_state':'PASS','feed_bad_data_fallback':'PASS','native_event_reuse':'PASS','quota':groups,'simulated_full_sweep_seconds':sec,'push_and_reconnect':'PASS','batch_wall_dispatch':'PASS','network':'not called during offline test'}
     except Exception as e:
         import traceback
         report={'ui':'FAIL','error':str(e),'trace':traceback.format_exc()}
