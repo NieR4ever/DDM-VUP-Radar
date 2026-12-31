@@ -6,7 +6,9 @@ VUP 雷达是 DD 监控室 CE 的虚拟主播开播看板。快速找直播、�
 
 [下载最新版](https://github.com/NieR4ever/DDM-VUP-Radar/releases/latest) · [问题反馈](https://github.com/NieR4ever/DDM-VUP-Radar/issues) · [更新日志](CHANGELOG.md)
 
-Windows | DD 监控室 CE 1.1.5 | MIT 开源
+Windows | DD 监控室 CE 1.1.5 起，已适配 1.1.7 | MIT 开源
+
+DD 1.1.7 会在关注列表变化时通知雷达。回放自动跟随使用已有内存缓存和该房间的回放时长，不额外取流。
 
 ![VUP 雷达界面](docs/dark.png)
 

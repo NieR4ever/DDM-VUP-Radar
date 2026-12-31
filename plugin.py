@@ -321,6 +321,8 @@ class Radar(QWidget):
     def check_conditions(self,audio,history,size):
         host=self.context.window
         items=[]
+        issue=getattr(history,'subscription_issue',None)
+        if callable(issue) and (warning:=issue()):items.append((1,warning,'danmaku'))
         block=checks.follow_block(host)
         enabled=bool(getattr(audio,'enabled',False))
         follow=self.auto_replay.isChecked()
@@ -941,12 +943,13 @@ class Radar(QWidget):
         self.update_detail()
         if not search_only:self.refresh_summary()
     def sync_follows(self):
-        self.follow_due=time.monotonic()+2
+        shared=getattr(self.owner,'follows_token',None) is not None
+        self.follow_due=float('inf') if shared else time.monotonic()+2
         if self.closing:return
         sidebar=getattr(self.context.window,'sidebar',None)
-        if not callable(getattr(sidebar,'rooms',None)):return
         try:
-            uids={uid for r in sidebar.rooms() if r.get('platform','bilibili')=='bilibili'
+            rows=self.context.rooms.follows() if shared else sidebar.rooms()
+            uids={uid for r in rows if r and r.get('platform','bilibili')=='bilibili'
                   for uid in self._rooms.get(str(r.get('room_id')),())}
         except (AttributeError,RuntimeError,TypeError):return
         if uids!=self.followed:
@@ -1083,15 +1086,24 @@ class ExistingReplayBridge:
         # Native instant caches already exist by the time we add a UI source.
         # No source is added for unbuffered, nonplaying, disk or off-wall rooms.
         if self.enabled():
-            minutes=self.cache_minutes(self.wall.host.settings.get('recording_replay_minutes'))
+            default=self.cache_minutes(self.wall.host.settings.get('recording_replay_minutes'))
+            duration=getattr(self.wall,'instant_minutes',None)
             for rid,tile in rooms.items():
                 if rid not in self.memory.instant or rid in self.wall.sources:continue
                 cache=self.memory.caches.get(rid)
-                if cache is None or cache.player is None or not tile.room.get('live'):continue
-                if self.wall.host.players.get(tile) is not cache.player:continue
-                if getattr(cache.player,'play_session',None)!=cache.session:continue
+                if cache is None or not tile.room.get('live'):continue
+                attached=(cache.player is not None and self.wall.host.players.get(tile) is cache.player
+                          and getattr(cache.player,'play_session',None)==cache.session)
+                # CE retains the published cache when detaching an input for
+                # a smooth quality switch. Keep only an already exposed source.
+                if not attached and not (rid in old and callable(duration) and cache.player is None
+                                         and getattr(cache,'capture',None) is not None):continue
+                minutes=duration(rid) if callable(duration) else default
                 source=old.pop(rid,None)
                 if source is None:source=self.source_type(dict(tile.room),minutes)
+                if source.minutes!=minutes:
+                    view=getattr(self.wall,'_reviews',{}).get(rid)
+                    if view is not None:view.set_limit(minutes*60)
                 source.minutes=minutes
                 self.wall.sources[rid]=source;self.auto[rid]=source
         for rid in old:
@@ -1124,6 +1136,10 @@ class VupRadarPlugin(api.Plugin):
             self.feed.plan=self.plan
             self.feed.start_if_needed=self.start_background_if_enabled
             context.window._ddm_offwall_v1=self.feed
+            self.follows_token=None
+            if getattr(context,'supports',lambda _:False)('rooms'):
+                try:self.follows_token=context.subscribe('follows.changed',self.on_event)
+                except (RuntimeError,ValueError,AttributeError):pass
             original=getattr(context.window,'_on_stats_updated',None)
             if callable(original):
                 def observe(*args,**kwargs):
@@ -1192,6 +1208,9 @@ class VupRadarPlugin(api.Plugin):
         self.panel.first_open=False
     def on_event(self,event,payload):
         # Only confirmed host transitions. A stopped player is not an offline room.
+        if event=='follows.changed':
+            if self.panel:self.panel.sync_follows()
+            return
         if event=='settings.changed' and self.panel:
             self.panel.refresh_monitor()
             return
@@ -1210,6 +1229,9 @@ class VupRadarPlugin(api.Plugin):
             self.pending_events.append(record)
             self.pending_events=self.pending_events[-256:]
     def on_unload(self):
+        if getattr(self,'follows_token',None) is not None:
+            self.context.unsubscribe(self.follows_token)
+            self.follows_token=None
         if hasattr(self,'stats_hook') and getattr(self.context.window,'_on_stats_updated',None) is self.stats_hook[1]:
             self.context.window._on_stats_updated=self.stats_hook[0]
         if hasattr(self,'feed') and getattr(self.context.window,'_ddm_offwall_v1',None) is self.feed:

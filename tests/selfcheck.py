@@ -156,6 +156,17 @@ def check_existing_replay(mod):
     src.comments.append((1,{}))
     w.memory.sync({'A':a,'B':b})
     assert w.sources['A'] is src and len(src.comments)==1
+    # 1.1.7 retains the published buffer while switching its input.
+    limits=[]
+    w.instant_minutes=lambda rid:5
+    w._reviews={'A':NS(set_limit=limits.append)}
+    w.memory.caches['A']=NS(player=None,session='sa',capture=object())
+    w.memory.sync({'A':a})
+    assert w.sources['A'] is src and src.minutes==5 and limits==[300]
+    assert not w.closed and len(src.comments)==1
+    w.memory.caches['A']=NS(player=pa,session='sa')
+    w.memory.sync({'A':a})
+    assert w.sources['A'] is src and limits==[300]
     # A new room already has the host's native instant cache: expose it.
     # C is live but never added to native cache, so it must not get a source.
     w.memory.instant={'B','C'}
