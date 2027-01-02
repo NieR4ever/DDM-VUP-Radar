@@ -22,14 +22,11 @@ ACCENT=(('#b32460', '#96184e', '#831240', '#ffffff'), ('#f6a4c9', '#ffbddd', '#d
 _core_spec=importlib.util.spec_from_file_location(__name__+"_catalog_core",Path(__file__).resolve().parent/'src'/"catalog_core.py")
 _core=importlib.util.module_from_spec(_core_spec)
 _core_spec.loader.exec_module(_core)
-load_catalog=_core.load_catalog
-roster_path=_core.roster_path
+fetch_discovery=_core.fetch_discovery
 select_batch=_core.select_batch
 native_fetch=_core.native_fetch
 apply_batch=_core.apply_batch
 fresh_live=_core.fresh_live
-get_public_catalog=_core.get_public_catalog
-save_public_catalog=_core.save_public_catalog
 INTERVAL_MS=_core.INTERVAL_MS
 FRESH_SECONDS=_core.FRESH_SECONDS
 def radar_icon(light=False):
@@ -76,7 +73,7 @@ class Model(QAbstractTableModel):
                 return '—' if trend['state'] in ('offline','stale','unknown') else '观察中'
             if c==11:return trend_display(r,c)
             if c==8:
-                tier=_core.group(r,self.owner.followed,candidates=self.owner.candidates)
+                tier=_core.group(r,self.owner.followed)
                 if tier=='low' and not r.get('last_live_at'):return '低·历史不足'
                 return {'high':'高','medium':'中','low':'低'}[tier]
             if c==9:return r.get('source') or '—'
@@ -103,7 +100,7 @@ class RadarWindow(QDialog):
     def __init__(self,content):
         host=content.context.window
         super().__init__(host)
-        self.setWindowTitle('VUP 雷达 · 全名册状态监控')
+        self.setWindowTitle('VUP 雷达 · 开播候选监控')
         self.setWindowIcon(radar_icon())
         self.setModal(False)
         self.resize(content.size())
@@ -127,10 +124,6 @@ class Radar(QWidget):
         self.followed=set();self.follow_due=0.
         self.wall_next=0.;self.wall_note='';self.wall_report=0.;self.recent_wall=None;self.removed_wall={}
         self.entries={}
-        for source in (roster_path(),_core.ROOT/'catalog.json'):
-            try:self.entries=load_catalog(source)
-            except (OSError,ValueError,TypeError,KeyError):continue
-            if self.entries:break
         self.scan=False;self.busy=False;self.stop_event=threading.Event();self.results=queue.Queue()
         self.worker=None;self.priority=[];self.cooldown_until=0.;self.next_due=0.;self.closing=False
         self.state_path=state_path or _core.ROOT/'radar_state.json'
@@ -144,35 +137,34 @@ class Radar(QWidget):
             try:return max(0.,min(maximum,float(previous.get(key) or 0)-time.time()))
             except (ValueError,TypeError):return 0.
         self.next_due=time.monotonic()+remaining('gate',60)
+        self.discovery_due=time.monotonic()+remaining('discovery_gate',86400)
+        self.discovery_started=0.;self.discovery_last=0.;self.discovery_error=''
+        self.discovery_worker=None;self.discovery_busy=False;self.discovery_results=queue.Queue()
+        self.discovery_cdns=_core.DiscoveryCDNs()
         self.cooldown_until=time.monotonic()+remaining('cooldown',86400)
-        self.feed_due=time.monotonic()+remaining('feed_due',_core.FEED_BACKOFF)
-        self.previous_feed=None
         self.blocked=previous.get('blocked') is True
         self.priority=[str(x) for x in (previous.get('priority') or []) if _core.safe_id(x)][:100]
-        self.candidates={str(x) for x in (previous.get('candidates') or []) if _core.safe_id(x)}
-        self.feed_message='共享名单尚未验证'
-        self.catalog_requested=False;self.event_queue=queue.Queue();self.cache_error=False
+        self.event_queue=queue.Queue();self.cache_error=False
         self.signals=_core.LiveSignals(self.event_queue)
         self.native_worker=None
         self.link_due=0.
-        self.status_started=0.
-        self.first_open=True;self.last_error='';self.last_update=0.;self.last_catalog_update=0.
+        self.status_started=0.;self.status_candidates={}
+        self.first_open=True;self.last_error='';self.last_update=0.
         root=QVBoxLayout(self);root.setContentsMargins(18,16,18,12);root.setSpacing(9)
         head=QLabel('VUP 雷达');head.setProperty('role','heading')
         heading=QHBoxLayout();heading.addWidget(head,1);root.addLayout(heading)
         self.toggle=QPushButton('开始监控');self.toggle.clicked.connect(self.toggle_scan)
         heading.addWidget(self.toggle)
         self.settings_btn,self.settings_box,settings=ui.preferences(heading,'监控设置')
-        self.settings_btn.setToolTip('更新主播名册、设置智能补墙、声音预录和墙外弹幕订阅')
+        self.settings_btn.setToolTip('查看在线发现、设置智能补墙、声音预录和墙外弹幕订阅')
         self.summary=QLabel();self.summary.setWordWrap(True);root.addWidget(self.summary)
         self.progress=QProgressBar();self.progress.setTextVisible(False);self.progress.setFixedHeight(6);root.addWidget(self.progress)
-        self.message=QLabel('已恢复本地进度。');self.message.setWordWrap(True);self.message.setProperty('role','hint')
+        self.message=QLabel('等待首次在线开播查询。');self.message.setWordWrap(True);self.message.setProperty('role','hint')
         root.addWidget(self.settings_box)
         roster=QHBoxLayout();settings.addLayout(roster)
-        roster.addWidget(ui.section('主播名册'))
-        self.feed_status_label=QLabel();self.feed_status_label.setWordWrap(True)
-        roster.addWidget(self.feed_status_label,1)
-        self.roster_btn=QPushButton('更新名单');self.roster_btn.clicked.connect(self.refresh_catalog);roster.addWidget(self.roster_btn)
+        roster.addWidget(ui.section('在线发现'))
+        self.roster_status_label=QLabel();self.roster_status_label.setWordWrap(True)
+        roster.addWidget(self.roster_status_label,1)
         tools=QHBoxLayout();root.addLayout(tools)
         self.search=QLineEdit();self.search.setPlaceholderText('主播名、UID、房间号、直播标题');tools.addWidget(self.search,1)
         self.search_timer=QTimer(self);self.search_timer.setSingleShot(True)
@@ -541,16 +533,14 @@ class Radar(QWidget):
         self.show()
         if self.first_open:
             self.first_open=False
-            if not self.blocked:self.set_scan(True)
-            else:self.message.setText('上次遇到平台限制。请确认官方验证完成后手动开始。')
+            self.set_scan(True)
     def set_scan(self,on):
         self.scan=on
-        if on and not self.entries:self.catalog_requested=True
         self.toggle.setText('暂停监控' if on else '开始监控')
         if on:
             self.next_due=max(self.next_due,time.monotonic(),self.cooldown_until)
             self.link_due=0.
-            self.message.setText('监控中，优先接收开播推送，定时补查。')
+            self.message.setText('监控中，在线发现开播候选，使用 B 站状态核实。')
         else:
             self.disconnect_status()
             self.message.setText('监控已暂停，保留上次查询结果。')
@@ -644,8 +634,8 @@ class Radar(QWidget):
     def persist(self):
         now=time.time();mono=time.monotonic()
         options=dict(gate=now+max(0,self.next_due-mono),
-            feed_due=now+max(0,self.feed_due-mono),cooldown=now+max(0,self.cooldown_until-mono),
-            blocked=self.blocked,priority=tuple(self.priority),candidates=tuple(self.candidates))
+            cooldown=now+max(0,self.cooldown_until-mono),
+            blocked=self.blocked,priority=tuple(self.priority),discovery_gate=now+max(0,self.discovery_due-mono))
         # Updates replace starts and heat_samples instead of mutating their lists.
         if self._saved_rows is None or self.closing:
             self._saved_rows={uid:r.copy() for uid,r in self.entries.items() if r.get('checked') or r.get('attempted')}
@@ -672,26 +662,21 @@ class Radar(QWidget):
         if not ids:
             self.message.setText('请选择有房间号的主播。');return
         self.priority=ids[:100]
-        if not self.blocked:self.set_scan(True)
+        self.set_scan(True)
         self.persist()
         self.message.setText(f'已优先安排 {len(self.priority)} 个房间刷新开播状态。'+('每次最多 100 个房间。' if len(ids)>100 else ''))
-    def refresh_catalog(self):
-        if self.busy:return
-        if time.monotonic()-self.last_catalog_update<300 and self.last_catalog_update:
-            self.message.setText('避免频繁请求，名单更新间隔至少5分钟。');return
-        self.last_catalog_update=time.monotonic();self.catalog_requested=True
-        self.message.setText('名册更新已排队，等待下一次安全请求间隔。')
     def start_worker(self,kind,arg):
-        if self.busy or self.closing or self.blocked or time.monotonic()<max(self.next_due,self.cooldown_until):return False
-        if kind=='status':self.status_started=time.time()
-        self.next_due=time.monotonic()+(INTERVAL_MS/1000 if kind=='status' else 8)+15
+        if kind!='status' or not arg or self.busy or self.closing or self.blocked or time.monotonic()<max(self.next_due,self.cooldown_until):return False
+        self.status_started=time.time()
+        self.status_candidates={rid:{uid:r.get('candidate_start') for uid,r in self._rooms.get(rid,{}).items()} for rid in arg}
+        self.next_due=time.monotonic()+INTERVAL_MS/1000+15
         saved=self.persist()
-        self.busy=True;self.roster_btn.setEnabled(False)
+        self.busy=True
         def run():
             saved.wait()
             if self.stop_event.is_set():return
             try:
-                data=native_fetch(arg) if kind=='status' else _core.fetch_living() if kind=='feed' else get_public_catalog()
+                data=native_fetch(arg)
                 self.results.put((kind,arg,data,None))
             except Exception as e:
                 # Do not log credentials, raw URLs, or response payloads.
@@ -699,8 +684,56 @@ class Radar(QWidget):
                 verification=bool(getattr(e,'verification',False))
                 self.results.put((kind,arg,None,(type(e).__name__,remain,verification,str(e)[:130])))
         self.worker=threading.Thread(target=run,name='VUPRadarStatus',daemon=True);self.worker.start();return True
+    def start_discovery(self):
+        now=time.monotonic()
+        if self.closing or not self.scan or self.discovery_busy or now<self.discovery_due:return False
+        self.discovery_started=time.time()
+        self.discovery_due=now+_core.discovery_delay()
+        self.discovery_busy=True
+        self.persist()
+        def run():
+            if self.stop_event.is_set():return
+            try:
+                base=self.discovery_cdns.initialize()
+                if self.stop_event.is_set():return
+                self.discovery_results.put((fetch_discovery(base),None))
+            except Exception as e:self.discovery_results.put((None,_core.discovery_error(e)))
+        self.discovery_worker=threading.Thread(target=run,name='VUPRadarDiscovery',daemon=True)
+        self.discovery_worker.start()
+        if self.isVisible():self.refresh_summary()
+        return True
+
+    def poll_discovery(self):
+        try:rows,error=self.discovery_results.get_nowait()
+        except queue.Empty:pass
+        else:
+            self.discovery_busy=False
+            if error:
+                label,eligible,backoff=error
+                if self.discovery_due<=time.monotonic():self.discovery_due=time.monotonic()+_core.discovery_delay()
+                if backoff:self.discovery_due=max(self.discovery_due,time.monotonic()+backoff)
+                switched=self.discovery_cdns.failed() if eligible else False
+                self.discovery_error=label
+                if switched:
+                    detail=f'连续 5 次失败；下一轮切换至 {self.discovery_cdns.current.split("//")[1]}'
+                elif eligible:
+                    detail=f'连续失败 {self.discovery_cdns.failures}/5，等待下一轮'
+                else:detail='服务访问/频率限制，等待冷却，不切换节点'
+                self.message.setText(f'在线查询失败（{label}），保留上次结果；{detail}。')
+            else:
+                self.discovery_cdns.success()
+                self.discovery_last=time.time()
+                self.discovery_error=''
+                self.entries=_core.merge_discovery(self.entries,rows)
+                self.index_rooms()
+                self.priority=[rid for rid in self.priority if rid in self._rooms]
+                self.message.setText(f'在线发现 {len(self.entries):,} 个开播候选；由 B站核实状态。')
+            self.persist();self.data_changed()
+        if self.scan:self.start_discovery()
+
     def poll(self):
         if self.closing:return
+        self.poll_discovery()
         if self.scan and time.monotonic()>=self.link_due:
             self.link_due=time.monotonic()+1
             self.sync_status_sources()
@@ -723,82 +756,40 @@ class Radar(QWidget):
             if source!='弹幕推送' and row.get('source')=='弹幕推送' and when-row['checked']<30:continue
             _core.apply_batch(known_rooms[room],[room],{room:dict(info,live=live)},when,source=source)
             self._changed_rooms.add(room)
-            self.candidates.discard(room)
             if room in self.priority:self.priority.remove(room)
             changed=True
         if changed:self.persist();self.data_changed()
         try:kind,arg,data,err=self.results.get_nowait()
         except queue.Empty:kind=None
-        if kind:
-            self.busy=False;self.roster_btn.setEnabled(True)
-            self.next_due=time.monotonic()+(INTERVAL_MS/1000 if kind=='status' else 8)
+        if kind=='status':
+            self.busy=False
+            self.next_due=time.monotonic()+INTERVAL_MS/1000
             if err:
                 typ,rem,verify,_=err
-                if kind=='status':
-                    # A denied request never turns a room into offline.
-                    self.cooldown_until=time.monotonic()+max(120,rem)
-                    self.blocked=True
-                    self.set_scan(False)
-                    self.message.setText('B站要求网页验证，监控暂停。请在官方界面处理验证后再开始。' if verify else
-                        f'本体直播状态请求失败（{typ}）。监控已暂停，至少等待{int(max(120,rem))}秒，可手动重新开始。')
-                elif kind=='feed':
-                    self.feed_message=f'共享名单不可用（{typ}），继续接收推送和低频核实'
-                    self.feed_due=time.monotonic()+_core.FEED_BACKOFF
-                    self.previous_feed=None
-                elif self.entries:self.message.setText(f'更新主播名册失败（{typ}），继续使用本地名册。')
-                else:
-                    self.set_scan(False)
-                    self.message.setText(f'首次获取名册失败（{typ}），请检查网络后重新开始监控。')
-            elif kind=='status':
+                # Failed requests never turn a room offline.
+                self.cooldown_until=time.monotonic()+max(120,rem)
+                self.blocked=verify
+                self.message.setText('B站要求网页验证，已暂停 B站核实；在线候选查询继续。' if verify else
+                    f'B站核实失败（{typ}），保留已有结果，冷却后继续。')
+            else:
                 self.last_update=time.time()
                 self._changed_rooms.update(arg)
                 batch={uid:r for room in arg for uid,r in self._rooms.get(room,{}).items()
-                       if r.get('checked',0)<=self.status_started}
-                # Timestamp the observation at request start. A queued transition
-                # from the middle of this request must still take precedence.
+                       if r.get('checked',0)<=self.status_started and
+                       (room not in self.status_candidates or self.status_candidates[room].get(uid)==r.get('candidate_start'))}
+                # An event after request start takes precedence.
                 apply_batch(batch,arg,data,self.status_started)
-                self.candidates.difference_update(arg)
                 self.priority=[rid for rid in self.priority if rid not in arg]
                 self.message.setText(f'本批请求 {len(arg)} 个房间，确认 {sum(type(v.get("live")) is bool for v in data.values())} 个。')
-            elif kind=='feed':
-                valid,self.feed_message=_core.evaluate_feed(self.entries,data)
-                if valid:
-                    self.candidates=_core.feed_changes(self.entries,valid,self.previous_feed,self.candidates)
-                    self.previous_feed=valid
-                else:
-                    self.previous_feed=None
-                    self.feed_due=time.monotonic()+_core.FEED_BACKOFF
-                self.message.setText(self.feed_message)
-            else:
-                try:new=save_public_catalog(data)
-                except (OSError,ValueError,TypeError):
-                    if not self.entries:self.set_scan(False)
-                    self.message.setText('名册保存失败，请检查插件目录的写入权限。')
-                    return
-                for uid,r in new.items():
-                    prev=self.entries.get(uid)
-                    if prev and prev['room']==r['room']:
-                        for k in _core.STATE_KEYS:
-                            if k in prev:r[k]=prev[k]
-                self.entries.update(new)
-                self.index_rooms()
-                self.message.setText(f'公开名单更新完成 · {len(self.entries):,} 个账号')
             self.persist();self.data_changed()
         now=time.monotonic()
         self.wall_tick(now)
         if not self.busy and not self.blocked and now>=max(self.cooldown_until,self.next_due):
-            if self.catalog_requested:
-                if self.start_worker('catalog',None):self.catalog_requested=False
-                return
             if self.scan:
-                if now>=self.feed_due:
-                    self.feed_due=now+_core.FEED_SECONDS
-                    self.start_worker('feed',None)
-                    return
                 tracked=()
                 if getattr(self.context.window,'wall',None) is not None:
                     tracked=[row['room'] for row in self.offwall(32)]
-                ids=select_batch(self.entries,self.priority,favorites=self.followed,candidates=self.candidates,tracked=tracked)
+                ids=select_batch(self.entries,self.priority,favorites=self.followed,tracked=tracked)
                 if not ids:
                     self.next_due=now+10
                     if self.isVisible():self.refresh_summary()
@@ -810,7 +801,7 @@ class Radar(QWidget):
     def toggle_auto_wall(self,on):
         self.context.set_setting('auto_wall',bool(on))
         self.wall_next=0.
-        if on and not self.blocked:self.set_scan(True)
+        if on:self.set_scan(True)
         if not on:self.wall_label.setText('智能补墙已关闭，不移动已上墙房间')
     def wall_tick(self,now):
         if now<self.wall_next:return
@@ -850,16 +841,15 @@ class Radar(QWidget):
             if status is True:live+=1
             elif status is False:off+=1
         known=live+off
-        self.summary.setText(f'收录 {n:,}  ·  有房间 {rooms:,}  ·  直播中 {live:,}  ·  未开播 {off:,}  ·  待核实 {rooms-known:,}  ·  关注 {len(self.followed):,}')
+        self.summary.setText(f'开播候选 {n:,}  ·  有房间 {rooms:,}  ·  直播中 {live:,}  ·  未开播 {off:,}  ·  待核实 {rooms-known:,}  ·  关注 {len(self.followed):,}')
         self.progress.setMaximum(max(1,rooms));self.progress.setValue(known)
-        groups={name:0 for name in ('high','medium','low')}
-        for row in self.entries.values():
-            if row['room']:groups[_core.group(row,self.followed,now,candidates=self.candidates)]+=1
-        self.progress.setFormat(f'25分钟内核实 {known:,}/{rooms:,} 个房间 | 高频 {groups["high"]} 中频 {groups["medium"]} 低频 {groups["low"]} | %p%')
-        self.feed_status_label.setText(self.feed_message+(' · 缓存写入失败' if self.cache_error else f' · 复用 {len(self.signals.links)} 路推送 · 待核实变化 {len(self.candidates)} 间'))
+        self.progress.setFormat(f'B站核实 {known:,}/{rooms:,} 个候选 | %p%')
+        last=time.strftime('%H:%M:%S',time.localtime(self.discovery_last)) if self.discovery_last else '尚未成功'
+        status='查询失败，保留上次结果' if self.discovery_error else '正在查询' if self.discovery_busy else '等待下一轮'
+        cdn=self.discovery_cdns.current.split('//')[1] if self.discovery_cdns.ready else '启动测速中' if self.discovery_busy else '待测速'
+        self.roster_status_label.setText(f'在线发现 · {status} · {cdn} · 连续失败 {self.discovery_cdns.failures}/5 · 上次成功 {last} · 间隔 60–90 秒')
         self.summary.setText(self.summary.text()+f'  ·  已核实 {known/max(rooms,1):.0%}')
-        self.progress.setToolTip(self.progress.format().replace('%p%',f'{self.progress.value()*100//max(rooms,1)}%')+
-            f'。优先使用开播推送和 DD 已有结果。雷达每批最多 {_core.BATCH} 间，补查间隔至少 {INTERVAL_MS//1000} 秒。')
+        self.progress.setToolTip('通过 liveStartTime 发现候选，B站状态核实后才用于自动补墙；查询失败不重试。')
     def sort_rows(self,rows):
         sort=self.sort.currentIndex()
         if sort==1:rows.sort(key=lambda r:(-r['followers'],r['name']))
@@ -1031,6 +1021,7 @@ class Radar(QWidget):
         self._saves.put(None)
         self._writer.join()
         if self.worker and self.worker.is_alive():self.worker.join(timeout=0.5)
+        if self.discovery_worker and self.discovery_worker.is_alive():self.discovery_worker.join(timeout=0.5)
         if self.dialog is not None:
             self.dialog.close()
             self.dialog.deleteLater()
@@ -1204,7 +1195,7 @@ class VupRadarPlugin(api.Plugin):
         self.panel=Radar(self)
         for event in self.pending_events:self.panel.event_queue.put(event)
         self.pending_events.clear()
-        if not self.panel.blocked:self.panel.set_scan(True)
+        self.panel.set_scan(True)
         self.panel.first_open=False
     def on_event(self,event,payload):
         # Only confirmed host transitions. A stopped player is not an offline room.

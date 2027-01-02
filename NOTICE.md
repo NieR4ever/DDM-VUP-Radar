@@ -1,5 +1,5 @@
 # 第三方说明
 
-本项目为独立的 DD 监控室 CE 插件。MIT 仅覆盖原创代码和文档。DD 监控室、PySide6 / Qt、平台服务及直播内容保留各自权利。安装包不含宿主或 Qt 运行库。
+本项目为独立 DD 监控室 CE 插件。MIT 许可适用于原创代码与文档；DD、Qt 和平台数据仍遵循各自许可。安装包不附带 Qt 运行库。
 
-首次监控使用 [DD Center 名册](https://cfapi.vtbs.moe/v1/info)，后续沿用本地缓存。仓库和安装包不含主播名册快照。
+数据来源：DD Center / VTBS 公开 API（https://github.com/dd-center/vtbs.moe/blob/master/api.md）。仅在线查询公开直播候选，未随插件分发第三方名册数据。

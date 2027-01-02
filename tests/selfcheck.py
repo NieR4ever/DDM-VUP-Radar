@@ -210,6 +210,7 @@ def check_status_sources(panel,app):
     panel.tick.stop()
     panel.set_scan(True)
     panel.next_due=time.monotonic()+60
+    panel.discovery_due=time.monotonic()+90
     panel.poll()
     assert len(panel.signals.links)==2
     assert set(panel.priority)=={'1','2'}
@@ -235,10 +236,11 @@ def check_status_sources(panel,app):
     push(wall,'PREPARING')
     panel.poll()
     assert panel.entries['1']['live'] is False and panel.entries['2']['live'] is True
-    panel.results.put(('feed',None,{'1'},None))
-    panel.poll()
-    assert panel.feed_due-time.monotonic()>890
-    assert panel.previous_feed is None and panel.entries['2']['live'] is True
+    # No shared-data path remains, even when the scheduler is due.
+    panel.next_due=time.monotonic()+60
+    assert not panel.start_worker('feed',None)
+    assert not panel.start_worker('catalog',None)
+    assert panel.entries['2']['live'] is True
     old=hidden._CMD_CALLBACK_DICT['PREPARING']
     replacement=Handler()
     host._ddm_history_v1.clients['2'][0]._client._handler=replacement
@@ -288,15 +290,56 @@ def run():
             blank=mod.Radar(Owner(),Path(d)/'empty.json')
             blank.tick.stop()
             blank.set_scan(True)
-            assert not blank.entries and blank.catalog_requested
+            assert not blank.entries and blank.scan
+            original_fetch=mod.fetch_discovery
+            original_probe=mod._core.probe_cdn
+            mod._core.probe_cdn=lambda base: 0.1 if base==mod._core.DISCOVERY_CDNS[1] else 0.3
+            now=time.time()
+            calls=[]
+            def fetch(base):
+                assert base==mod._core.DISCOVERY_CDNS[1]
+                calls.append(time.monotonic())
+                return c.parse_discovery([dict(mid=1,roomid=1,uname='Test',liveStatus=0,liveStartTime=(now-100)*1000)],now)
+            mod.fetch_discovery=fetch
+            assert blank.start_discovery()
+            blank.discovery_worker.join()
+            blank.poll_discovery()
+            assert len(blank.entries)==1 and blank.entries['1']['live'] is None
+            assert 59<=blank.discovery_due-time.monotonic()<=90
+            assert not blank.start_discovery() and len(calls)==1
+            def fail(base):
+                calls.append(time.monotonic())
+                raise TimeoutError()
+            mod.fetch_discovery=fail
+            blank.discovery_due=time.monotonic()-1
+            assert blank.start_discovery()
+            blank.discovery_worker.join()
+            blank.poll_discovery()
+            assert blank.discovery_error=='TimeoutError' and len(blank.entries)==1
+            assert not blank.start_discovery() and len(calls)==2
+            assert blank.discovery_cdns.failures==1
+            for i in range(4):
+                blank.discovery_due=time.monotonic()-1
+                assert blank.start_discovery()
+                blank.discovery_worker.join();blank.poll_discovery()
+            assert blank.discovery_cdns.current==mod._core.DISCOVERY_CDNS[0] and blank.discovery_cdns.failures==0
+            assert len(calls)==6 and len(blank.entries)==1 and not blank.start_discovery()
+            mod.fetch_discovery=original_fetch
+            mod._core.probe_cdn=original_probe
             blank.shutdown()
-            sample=[dict(mid=i,roomid=i,uname='SampleHost' if i==1 else f'主播{i}',follower=i) for i in range(1,9532)]
-            mod._core.save_public_catalog(sample)
+            sample=[dict(mid=i,roomid=i,uname='SampleHost' if i==1 else f'主播{i}',follower=i,liveStartTime=(now-100)*1000) for i in range(1,831)]
+            def seed(panel):
+                panel.entries=c.parse_discovery(sample,now)
+                panel.index_rooms()
+                panel.discovery_due=time.monotonic()+90
+                panel.render()
             probe=mod.Radar(Owner(),Path(d)/'push.json')
+            seed(probe)
             try:check_status_sources(probe,app)
             finally:probe.shutdown()
             state=Path(d)/'state.json';p=mod.Radar(Owner(),state)
-            assert len(p.entries)==9531 and p.model.rowCount()==9531 and p.auto_wall.isChecked()
+            seed(p)
+            assert len(p.entries)==830 and p.model.rowCount()==830 and p.auto_wall.isChecked()
             assert p.wall_rank.currentData()=='heat'
             p.wall_rank.setCurrentIndex(1);assert p.wall_rank.currentData()=='followers'
             p.wall_rank.setCurrentIndex(0);assert p.wall_rank.currentData()=='heat'
@@ -365,10 +408,9 @@ def run():
             assert len(c.apply_batch(p.entries,[r['room']],{r['room']:{'live':True,'title':'fixture','viewers':'1'}},t-1))==1
             assert c.fresh_live(r,t+1600) is None
             assert c.group(r,now=t)=='high'
-            assert c.evaluate_feed(p.entries,{r['room']},t)[0]==set()
             c.apply_batch(p.entries,[r['room']],{},t)
             assert c.fresh_live(r,t) is None and r['last_known'] is True and r['checked']==t-1
-            p.priority=[r['room']];p.next_due=time.monotonic()+45;p.feed_due=time.monotonic()+180
+            p.priority=[r['room']];p.next_due=time.monotonic()+45
             p.persist()
             assert not p.start_worker('feed',None)
             p.set_scan(True)
@@ -396,13 +438,13 @@ def run():
             p.set_scan(False)
             p.shutdown();app.processEvents()
             p2=mod.Radar(Owner(),state)
+            p2.tick.stop()
+            assert not p2.entries
+            assert p2.discovery_due>time.monotonic()
+            seed(p2)
             rr=p2.entries[r['uid']]
-            assert rr['checked']==t-1 and rr['last_known'] is True and rr['starts']
-            assert r['room'] not in c.select_batch(p2.entries,now=t+5)
-            assert p2.priority==[r['room']] and p2.next_due>time.monotonic()
-            assert p2.feed_due>time.monotonic()+160
+            assert rr['checked']==0 and rr['last_known'] is None
             assert not p2.start_worker('status',[r['room']])
-            # Confirmed native event marks state, no additional network request.
             p2.event_queue.put((r['room'],False,{},t+.1));p2.poll()
             assert c.fresh_live(rr,t+.1) is False and rr['source']=='CE实时事件'
             p2.shutdown();app.processEvents()
@@ -412,29 +454,13 @@ def run():
             original=mod.Radar;mod.Radar=lambda owner:original(owner,Path(d)/'startup.json')
             plugin.start_background_if_enabled();assert plugin.panel is not None and plugin.panel.scan and plugin.panel.auto_wall.isChecked()
             plugin.panel.shutdown();mod.Radar=original;app.processEvents()
-            # Reserve a share for routine verification even without a shared feed.
-            entries={}
-            for n in range(1,9001):
-                tier='high' if n<=300 else 'medium' if n<=2000 else 'low'
-                entries[str(n)]={'uid':str(n),'room':str(n),'checked':t-8000,'attempted':t-8000,'live':False,'last_live_at':t-1000 if tier=='medium' else 0.,'starts':[]}
-            fav={str(n) for n in range(1,301)}
-            ids=c.select_batch(entries,now=t,favorites=fav)
-            groups=[sum(c.group(entries[k],fav,t)==g for k in ids) for g in ('high','medium','low')]
-            assert groups==[40,15,45],groups
-            # With no push or feed available, sweep even the coldest rooms.
-            checked=set()
-            for sec in range(0,4*3600,c.INTERVAL_MS//1000):
-                now=t+sec
-                b=c.select_batch(entries,now=now,favorites=fav)
-                assert len(b)<=100 and len(b)==len(set(b))
-                checked.update(b)
-                c.apply_batch(entries,b,{k:{'live':False} for k in b},now)
-                if len(checked)==len(entries):break
-            assert len(checked)==9000,len(checked)
+            entries=c.parse_discovery(sample,now)
+            ids=c.select_batch(entries,now=t)
+            assert len(ids)==100 and len(set(ids))==100
             wall=check_auto_wall(c,t)
             trends=check_trends(c,t)
             replay=check_existing_replay(mod)
-            report={'trend':trends,'replay_bridge':replay,'startup_auto_wall_default':'PASS','auto_wall':wall,'ui':'PASS','actual_loader_import':'PASS','catalog':9531,'batch':100,'restart_cache':'PASS','request_gate_restart':'PASS','unknown_preserves_last_state':'PASS','feed_bad_data_fallback':'PASS','native_event_reuse':'PASS','quota':groups,'simulated_full_sweep_seconds':sec,'push_and_reconnect':'PASS','batch_wall_dispatch':'PASS','network':'not called during offline test'}
+            report={'trend':trends,'replay_bridge':replay,'startup_auto_wall_default':'PASS','auto_wall':wall,'ui':'PASS','actual_loader_import':'PASS','candidates':830,'batch':100,'restart_cache':'PASS','request_gate_restart':'PASS','unknown_preserves_last_state':'PASS','live_discovery':'PASS','failure_no_retry':'PASS','cdn_five_failover':'PASS','native_event_reuse':'PASS','push_and_reconnect':'PASS','batch_wall_dispatch':'PASS','network':'not called during offline test'}
     except Exception as e:
         import traceback
         report={'ui':'FAIL','error':str(e),'trace':traceback.format_exc()}

@@ -4,8 +4,6 @@ from collections import defaultdict
 ROOT=Path(__file__).resolve().parents[1]
 BATCH=100
 INTERVAL_MS=45000
-FEED_SECONDS=180
-FEED_BACKOFF=900
 FRESH_SECONDS=1500
 DAY=86400
 HISTORY_DAYS=14
@@ -17,9 +15,9 @@ def valid_time(value, now):
     except (ValueError,TypeError): return 0.
     return value if math.isfinite(value) and 0 < value <= now+5 else 0.
 
-def group(row, favorites=(), now=None, candidates=()):
+def group(row, favorites=(), now=None):
     now=time.time() if now is None else now
-    if (row.get('uid') in favorites or row.get('room') in candidates or
+    if (row.get('uid') in favorites or
             fresh_live(row,now) is True or row.get('last_known') is True):
         return 'high'
     starts=[t for t in row.get('starts',[]) if 0<=now-t<=HISTORY_DAYS*DAY]
@@ -38,34 +36,143 @@ def safe_id(x):
     x=str(x or '')
     return x if x.isdigit() and int(x)>0 else ''
 
-def load_catalog(path):
-    data=json.loads(Path(path).read_text(encoding='utf-8'))
-    entries=data.get('items',[]) if isinstance(data,dict) else data
-    if not isinstance(entries,list): raise ValueError('Invalid roster')
-    result={}
-    for x in entries:
-        if not isinstance(x,dict):continue
-        uid=safe_id(x.get('mid'))
-        if not uid:continue
-        room=safe_id(x.get('roomid'))
-        try:followers=max(0,int(x.get('follower') or 0))
-        except (ValueError,TypeError):followers=0
-        result[uid]={'uid':uid,'room':room,'name':str(x.get('uname') or uid),'followers':followers,'title':'','viewers':'','live':None,'checked':0.,'attempted':0.,'last_live_at':0.,'last_known':None,'starts':[],'source':'','observed_since':0.}
-    if not result:raise ValueError('Empty roster')
-    return result
+DISCOVERY_CDNS=('https://api.vtbs.moe','https://cfapi.vtbs.moe','https://hkapi.vtbs.moe')
+DISCOVERY_URL=DISCOVERY_CDNS[0]+'/v1/info'
+CDN_FAILURE_THRESHOLD=5
+DISCOVERY_MIN=60
+DISCOVERY_JITTER=30
+DISCOVERY_MAX_BYTES=32*1024*1024
 
-def roster_path():
-    cache=ROOT/'catalog_local.json'
-    return cache if cache.is_file() else ROOT/'catalog.json'
+def discovery_delay():
+    import random
+    return DISCOVERY_MIN+random.uniform(0,DISCOVERY_JITTER)
+
+def parse_discovery(payload,now=None):
+    """Only a complete valid public snapshot may replace the candidate list."""
+    now=time.time() if now is None else now
+    if not isinstance(payload,list) or not payload:
+        raise ValueError('Invalid or empty directory response')
+    rows={}
+    valid=0
+    for x in payload:
+        if not isinstance(x,dict) or 'liveStartTime' not in x:
+            raise ValueError('Incomplete directory response')
+        uid=safe_id(x.get('mid'))
+        room=safe_id(x.get('roomid'))
+        if not uid:raise ValueError('Invalid directory UID')
+        try:
+            raw=float(x.get('liveStartTime') or 0)
+        except (ValueError,TypeError):raise ValueError('Invalid stream start')
+        if not math.isfinite(raw) or raw<0:raise ValueError('Invalid stream start')
+        valid+=1
+        if not room or not raw:continue
+        start=valid_time(raw/1000,now)
+        if not start:continue
+        try:followers=max(0,int(x.get('follower') or 0))
+        except (ValueError,TypeError,OverflowError):followers=0
+        rows[uid]={'uid':uid,'room':room,'name':str(x.get('uname') or uid),
+                   'followers':followers,'title':str(x.get('title') or ''),
+                   'candidate_start':start,'viewers':'','live':None,
+                   'checked':0.,'attempted':0.,'last_live_at':0.,'last_known':None,
+                   'starts':[],'source':'','observed_since':0.}
+    if valid!=len(payload):raise ValueError('Incomplete directory response')
+    return rows
+
+def probe_cdn(base):
+    """Measure one small public ping, not a full roster download."""
+    import urllib.request
+    import http.client
+    start=time.monotonic()
+    try:
+        request=urllib.request.Request(base+'/meta/ping',headers={
+            'Accept':'text/plain, application/json','User-Agent':'DDM-VUP-Radar/1.6.4'})
+        with urllib.request.urlopen(request,timeout=8) as response:
+            if response.read(64).strip()!=b'pong':return None
+        return time.monotonic()-start
+    except (OSError,ValueError,http.client.HTTPException):return None
+
+class DiscoveryCDNs:
+    """Rank official endpoints once per startup; fail over only after five
+    consecutive scheduled availability failures. Never parallel-fetch data."""
+    def __init__(self):
+        self.order=DISCOVERY_CDNS
+        self.latencies={}
+        self.ready=False
+        self.index=0
+        self.failures=0
+
+    @property
+    def current(self):return self.order[self.index]
+
+    def initialize(self,measure=None):
+        if self.ready:return self.current
+        from concurrent.futures import ThreadPoolExecutor
+        measure=measure or probe_cdn
+        with ThreadPoolExecutor(max_workers=len(DISCOVERY_CDNS)) as pool:
+            values=tuple(pool.map(measure,DISCOVERY_CDNS))
+        self.latencies=dict(zip(DISCOVERY_CDNS,values))
+        self.order=tuple(sorted(DISCOVERY_CDNS,key=lambda base:(
+            self.latencies[base] is None,self.latencies[base] if self.latencies[base] is not None else float('inf'))))
+        self.ready=True
+        return self.current
+
+    def success(self):self.failures=0
+
+    def failed(self):
+        self.failures+=1
+        if self.failures<CDN_FAILURE_THRESHOLD:return False
+        self.index=(self.index+1)%len(self.order)
+        self.failures=0
+        return True
+
+def discovery_error(exc):
+    """A service-wide access/limit response is not a CDN outage."""
+    from urllib.error import HTTPError
+    from email.utils import parsedate_to_datetime
+    limited=isinstance(exc,HTTPError) and exc.code in (401,403,429)
+    delay=300 if limited else 0
+    if isinstance(exc,HTTPError):
+        header=exc.headers.get('Retry-After') if exc.headers else None
+        if header:
+            try:
+                seconds=float(header)
+                if math.isfinite(seconds):delay=max(delay,seconds)
+            except (TypeError,ValueError):
+                try:delay=max(delay,parsedate_to_datetime(header).timestamp()-time.time())
+                except (TypeError,ValueError,OverflowError):pass
+    return type(exc).__name__+(f' {exc.code}' if isinstance(exc,HTTPError) else ''),not limited,delay
+
+def fetch_discovery(base=DISCOVERY_CDNS[0]):
+    import urllib.request
+    if base not in DISCOVERY_CDNS:raise ValueError('Unknown CDN')
+    request=urllib.request.Request(base+'/v1/info',headers={
+        'Accept':'application/json','User-Agent':'DDM-VUP-Radar/1.6.4'})
+    # One scheduled request, no automatic retry.
+    with urllib.request.urlopen(request,timeout=30) as response:
+        raw=response.read(DISCOVERY_MAX_BYTES+1)
+    if len(raw)>DISCOVERY_MAX_BYTES:raise ValueError('Directory response too large')
+    return parse_discovery(json.loads(raw))
+
+def merge_discovery(previous,candidates):
+    """Candidate discovery never certifies a room or overwrites a native event."""
+    result={}
+    for uid,new in candidates.items():
+        old=previous.get(uid)
+        if old and old.get('room')==new['room'] and old.get('candidate_start')==new['candidate_start']:
+            row={**old,'name':new['name'],'followers':new['followers']}
+            if not row.get('title'):row['title']=new['title']
+        else:row=new.copy()
+        result[uid]=row
+    return result
 
 def fresh_live(row,now=None):
     now=time.time() if now is None else now
     age=now-row.get('checked',0)
     return row.get('live') if row.get('checked',0)>0 and 0<=age<FRESH_SECONDS else None
 
-def select_batch(entries,priority=(),now=None,*,favorites=(),candidates=(),tracked=()):
+def select_batch(entries,priority=(),now=None,*,favorites=(),tracked=()):
     now=time.time() if now is None else now
-    favorites=set(favorites);candidates=set(candidates);priority=set(priority);tracked=set(tracked)
+    favorites=set(favorites);priority=set(priority);tracked=set(tracked)
     by_room={}
     for r in entries.values():
         room=r.get('room')
@@ -75,18 +182,18 @@ def select_batch(entries,priority=(),now=None,*,favorites=(),candidates=(),track
     for room,r in by_room.items():
         attempted=max(r.get('attempted',0),r.get('checked',0))
         if attempted and now-attempted<60:continue
-        if room in priority or room in candidates:
-            changes.append((room not in priority, attempted, room))
+        if room in priority:
+            changes.append((attempted, room))
             continue
         # Keep useful samples for the rooms in rotation within the existing
         # batch budget. Never fetch additional data to calculate a ranking.
         active=room in tracked and fresh_live(r,now) is True
-        tier='high' if active else group(r,favorites,now,candidates)
-        if attempted and now-attempted<(120 if active else CADENCE[tier]):continue
+        tier='high' if active else group(r,favorites,now)
+        if attempted and now-attempted<(120 if active else 300 if r.get('candidate_start') else CADENCE[tier]):continue
         groups[tier].append((attempted,room,active))
     for arr in groups.values():arr.sort()
-    # Drain manual requests and changes first, especially on the first snapshot.
-    picked=[row[2] for row in sorted(changes)[:BATCH]]
+    # Drain explicit priority requests first, within the same batch budget.
+    picked=[row[1] for row in sorted(changes)[:BATCH]]
     if len(picked)==BATCH:return picked
     # Leave space for the rest of the high tier, even with 32 tracked rooms.
     timely=[item for item in groups['high'] if item[2]][:16]
@@ -234,10 +341,10 @@ def apply_batch(entries,requested,result,now=None,*,source='B站批量'):
     return started
 
 STATE_KEYS=('live','checked','attempted','last_live_at','last_known','starts','source','observed_since','title','viewers','heat_samples','heat_start')
-def save_state(entries,path=None,*,gate=0.,feed_due=0.,priority=(),cooldown=0.,blocked=False,candidates=()):
+def save_state(entries,path=None,*,gate=0.,priority=(),cooldown=0.,blocked=False,discovery_gate=0.):
     path=Path(path or ROOT/'radar_state.json')
     rows={r['room']:{k:r[k] for k in STATE_KEYS if k in r} for r in entries.values() if r.get('room') and (r.get('checked') or r.get('attempted'))}
-    data={'version':1,'saved':time.time(),'gate':gate,'feed_due':feed_due,'priority':list(priority)[:100],'cooldown':cooldown,'blocked':bool(blocked),'candidates':list(candidates)}
+    data={'version':1,'saved':time.time(),'gate':gate,'priority':list(priority)[:100],'cooldown':cooldown,'blocked':bool(blocked),'discovery_gate':discovery_gate}
     tmp=path.with_suffix('.tmp')
     # Keep individual encoder calls short so a large checkpoint cannot hold
     # the interpreter lock over the whole roster.
@@ -266,41 +373,7 @@ def restore_state(entries,path=None,now=None):
         r['heat_start']=valid_time(saved.get('heat_start'),now)
         starts=saved.get('starts',[])
         r['starts']=sorted(set(t for t in (valid_time(v,now) for v in starts) if t and now-t<=HISTORY_DAYS*DAY))[-64:] if isinstance(starts,list) else []
-    return {k:data.get(k) for k in ('gate','feed_due','priority','cooldown','blocked','candidates','saved')}
-
-def fetch_living():
-    import urllib.request
-    req=urllib.request.Request('https://cfapi.vtbs.moe/v1/living',headers={'User-Agent':'VUP-Radar/1.1','Accept':'application/json'})
-    with urllib.request.urlopen(req,timeout=10) as response:raw=json.load(response)
-    if not isinstance(raw,list):raise ValueError('在播名单格式异常')
-    return {safe_id(x) for x in raw if safe_id(x)}
-
-def evaluate_feed(entries,ids,now=None):
-    now=time.time() if now is None else now
-    known={r['room'] for r in entries.values() if r['room']}
-    candidates=set(ids)&known
-    direct={r['room'] for r in entries.values() if fresh_live(r,now) is True}
-    # A tiny or poorly matching feed may be stale. Never mark an absent room offline.
-    if len(candidates)<5 or (len(direct)>=10 and len(candidates&direct)/len(direct)<.5):
-        return set(),'共享名单疑似不完整，继续接收推送和低频核实'
-    return candidates,'共享名单已同步'
-
-def feed_changes(entries, current, previous, pending, now=None):
-    """Only a confirmed host result can change a room's state."""
-    now=time.time() if now is None else now
-    live={r['room'] for r in entries.values() if fresh_live(r,now) is True}
-    if previous is None:
-        changed=current | live
-    else:
-        changed=(current ^ previous) | pending
-        # If a batch had no usable answer, a still-present room deserves
-        # another look before it falls into the cold full-roster sweep.
-        changed.update(r['room'] for r in entries.values()
-                       if r.get('room') in current and fresh_live(r,now) is None
-                       and now-r.get('attempted',0)>=600)
-    # A missing room is just a hint. Confirm both directions through CE.
-    return changed & (current ^ live)
-
+    return {k:data.get(k) for k in ('gate','priority','cooldown','blocked','saved','discovery_gate')}
 
 class LiveSignals:
     """Listen on the CE blivedm handlers that are already connected.
@@ -371,21 +444,6 @@ class LiveSignals:
 
     def close(self):
         for key in list(self.links):self._detach(key)
-
-def get_public_catalog():
-    import urllib.request
-    req=urllib.request.Request('https://cfapi.vtbs.moe/v1/info',headers={'User-Agent':'VUP-Radar/1.1','Accept':'application/json'})
-    with urllib.request.urlopen(req,timeout=12) as response:raw=json.load(response)
-    if not isinstance(raw,list):raise ValueError('名册格式异常')
-    rows=[{k:x.get(k) for k in ('mid','uname','roomid','follower')} for x in raw if isinstance(x,dict) and safe_id(x.get('mid'))]
-    if len(rows)<100:raise ValueError('名册返回数量异常')
-    return rows
-
-def save_public_catalog(rows):
-    tmp=ROOT/'catalog_local.tmp'
-    tmp.write_text(json.dumps({'items':rows,'fetchedAt':time.time()},ensure_ascii=False,separators=(',',':')),encoding='utf-8')
-    tmp.replace(ROOT/'catalog_local.json')
-    return load_catalog(ROOT/'catalog_local.json')
 
 # No network here. The host is the sole owner of the video tiles.
 def concurrent(row,now=None):
